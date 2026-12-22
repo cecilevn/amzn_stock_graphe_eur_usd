@@ -54,5 +54,9 @@ jobs:
       - name: Fail the job if the update was stale or errored
         if: steps.run_update.outcome == 'failure'
         run: |
-          echo "::error::update.py reported a failure (stale history or a fetch error) — see the 'Fetch new sessions' step log above."
+          # Since 2026-12-22, update.py exits non-zero only when history.csv is
+          # stale (5+ business days without a new session) or on a real error
+          # (corrupted history, bug). A source failing on one run is a
+          # ::warning:: annotation instead, see update.py and the README.
+          echo "::error::update.py failed: history is stale (a source has been down for days) or a real error occurred — see the 'Fetch new sessions' step log above."
           exit 1

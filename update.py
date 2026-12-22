@@ -3,6 +3,19 @@
 index.html, and alert if the history has gone stale.
 
 Never rewrites existing rows in history.csv — see amzn_stock_SPEC.md.
+
+When the job fails (changed 2026-12-22): only when history.csv is stale
+(no new session for more than STALE_AFTER_BUSINESS_DAYS business days),
+as amzn_stock_SPEC.md asks. A source that fails on one run (price API
+down, ECB timeout) no longer fails the job by itself: the run prints a
+GitHub `::warning::` annotation instead, and the missing sessions are
+picked up by the next run that works. Before this, every one-off source
+hiccup sent a failure notification — 2026-12-18, -19 and -20 in a row —
+for sessions a later run filled in without help. If a source stays down,
+the staleness check still fails the job after 5 business days.
+
+Errors that are not a fetch failure (a broken history.csv, an integrity
+check, a bug) still crash the run and fail the job right away.
 """
 
 from __future__ import annotations
@@ -11,6 +24,8 @@ import argparse
 import sys
 from datetime import date, timedelta
 from pathlib import Path
+
+import requests
 
 from lib.fx import fetch_ecb_rates
 from lib.history import HistoryRow, append_rows, count_data_rows, read_all_rows, read_last_date, verify_integrity
@@ -28,6 +43,18 @@ STALE_AFTER_BUSINESS_DAYS = 5
 # sessions and the tail lookback render.build_sources_note needs to
 # describe any forward-fill currently in effect.
 FX_WINDOW_BUFFER_DAYS = 30
+
+# What counts as "a source failed on this run" (downgraded to a warning)
+# rather than a bug (left to crash): network errors from requests, and
+# the RuntimeError/ValueError our fetchers raise on an unusable answer
+# (SourceError is a RuntimeError).
+FETCH_ERRORS = (requests.RequestException, RuntimeError, ValueError)
+
+
+def warn(message: str) -> None:
+    """Print a GitHub Actions warning annotation: shown on the run's page,
+    but does not fail the job or send a failure notification."""
+    print(f"::warning::{message}")
 
 
 def business_days_since(last_date: date, today: date) -> int:
@@ -47,13 +74,25 @@ def run_update(history_path: Path, template_path: Path, output_path: Path, today
     last_date = read_last_date(history_path)
     previous_row_count = count_data_rows(history_path)
 
-    new_prices, price_source = fetch_new_prices(last_date)
-    print(f"{len(new_prices)} new session(s) from {price_source}")
+    try:
+        new_prices, price_source = fetch_new_prices(last_date)
+        print(f"{len(new_prices)} new session(s) from {price_source}")
+    except FETCH_ERRORS as error:
+        new_prices = []
+        warn(f"price fetch failed on this run, will retry next run: {error!r}")
 
     fx_window_start = last_date - timedelta(days=FX_WINDOW_BUFFER_DAYS)
-    fx = fetch_ecb_rates(fx_window_start, today)
+    try:
+        fx = fetch_ecb_rates(fx_window_start, today)
+    except FETCH_ERRORS as error:
+        fx = None
+        # Without rates, new sessions can't be converted to EUR, and
+        # index.html's sources note can't be rebuilt: append nothing,
+        # leave index.html as it is. Nothing is lost: the next run asks
+        # again for every session after history.csv's last date.
+        warn(f"ECB rate fetch failed on this run, nothing appended, will retry next run: {error!r}")
 
-    if new_prices:
+    if new_prices and fx is not None:
         new_rows = []
         for price in new_prices:
             eur_per_usd, rate_date = fx.eur_per_usd_asof(price.trade_date)
@@ -73,8 +112,9 @@ def run_update(history_path: Path, template_path: Path, output_path: Path, today
 
     verify_integrity(history_path, previous_row_count)
 
-    all_rows = read_all_rows(history_path)
-    render_index_html(template_path, output_path, all_rows, fx)
+    if fx is not None:
+        all_rows = read_all_rows(history_path)
+        render_index_html(template_path, output_path, all_rows, fx)
 
     last_date = read_last_date(history_path)
     gap = business_days_since(last_date, today)

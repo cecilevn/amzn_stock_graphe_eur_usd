@@ -20,7 +20,7 @@ import csv
 import io
 from datetime import date
 
-import requests
+from .net import get_with_retry
 
 ECB_API_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A"
 REQUEST_TIMEOUT = 30
@@ -60,7 +60,9 @@ def fetch_ecb_rates(start: date, end: date) -> FxRates:
     history, so the window must be wide enough to resolve every date
     that will be looked up against the result.
     """
-    resp = requests.get(
+    # Retried: data-api.ecb.europa.eu timed out once on 2026-12-20 and
+    # failed a whole run on its own; see lib/net.py.
+    resp = get_with_retry(
         ECB_API_URL,
         params={"format": "csvdata", "startPeriod": start.isoformat(), "endPeriod": end.isoformat()},
         timeout=REQUEST_TIMEOUT,

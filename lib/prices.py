@@ -1,12 +1,18 @@
 """Fetch AMZN daily closes newer than a given date.
 
-Primary source: Stooq CSV export. Fallbacks, tried in order, only used
-when the previous source fails outright: yfinance (undocumented Yahoo
-API, breaks a couple of times a year), then Nasdaq's own historical
-quote endpoint (also undocumented, same risk class as yfinance — kept
-as a second, independent fallback so one source's outage doesn't stop
-updates while another is down at the same time — see
-amzn_stock_SPEC.md).
+Sources, tried in order, each only used when the previous one fails
+outright: yfinance (undocumented Yahoo API, breaks a couple of times a
+year), then Nasdaq's own historical quote endpoint (also undocumented,
+same risk class — kept as an independent fallback so one source's outage
+doesn't stop updates), then Stooq's CSV export.
+
+Stooq was the primary source in amzn_stock_SPEC.md, but it has served an
+anti-bot challenge page instead of data on every run since 2026-08-30.
+Changed 2026-12-22: it is now tried last instead of first, so a run no
+longer spends a request on a source known to be blocked before reaching
+the ones that work. It is kept (not removed) so that if Stooq lifts the
+block, it still serves as a last resort; `fetch_stooq` detects the
+challenge page and raises, so keeping it costs one fast request.
 """
 
 from __future__ import annotations
@@ -18,6 +24,8 @@ from datetime import date
 from typing import NamedTuple
 
 import requests
+
+from .net import get_with_retry
 
 STOOQ_URL = "https://stooq.com/q/d/l/?s=amzn.us&i=d"
 NASDAQ_URL = "https://api.nasdaq.com/api/quote/AMZN/historical"
@@ -75,7 +83,7 @@ def fetch_yfinance(since: date) -> list[PriceRow]:
     """Raises on a genuine fetch failure. An empty result is not an error —
     it just means no session newer than `since` is available yet, same as
     an empty-but-well-formed Stooq response."""
-    import yfinance as yf  # lazy import: only needed on fallback
+    import yfinance as yf  # lazy import
 
     hist = yf.Ticker("AMZN").history(start=since.isoformat(), auto_adjust=True)
 
@@ -85,11 +93,34 @@ def fetch_yfinance(since: date) -> list[PriceRow]:
         if trade_date > since:
             rows.append(PriceRow(trade_date, round(float(record["Close"]), 6)))
     rows.sort(key=lambda r: r.trade_date)
-    return _reject_non_finite(rows, "yfinance")
+    return _reject_non_finite(_drop_unsettled_last_session(rows), "yfinance")
+
+
+def _drop_unsettled_last_session(rows: list[PriceRow]) -> list[PriceRow]:
+    """Drop the most recent session if, and only if, its close is NaN.
+
+    Why (added 2026-12-22): Yahoo reports the latest session with a NaN
+    close for some hours after the close — seen at ~01:50 UTC on
+    2026-12-18 and 2026-12-19, while the same call succeeded at 09:40
+    UTC. Before this, that one NaN made the whole yfinance answer count
+    as failed, including the earlier, settled sessions in it. Dropping
+    just that row keeps the good rows; the dropped session is not lost,
+    it is fetched by the next run (history only ever asks for sessions
+    after its last date).
+
+    A NaN anywhere else is not an "unsettled latest session" and still
+    makes `_reject_non_finite` fail the source.
+    """
+    if rows and not math.isfinite(rows[-1].close_usd):
+        print(f"  yfinance: latest session {rows[-1].trade_date} has no settled close yet (NaN), skipping it until the next run")
+        return rows[:-1]
+    return rows
 
 
 def fetch_nasdaq(since: date) -> list[PriceRow]:
-    resp = requests.get(
+    # Retried: api.nasdaq.com regularly times out from GitHub's runners
+    # (e.g. 2026-12-18 and 2026-12-19), see lib/net.py.
+    resp = get_with_retry(
         NASDAQ_URL,
         params={
             "assetclass": "stocks",
@@ -121,13 +152,14 @@ def fetch_nasdaq(since: date) -> list[PriceRow]:
 def fetch_new_prices(since: date) -> tuple[list[PriceRow], str]:
     """Return (new rows strictly after `since`, source name used).
 
-    Tries Stooq first, then yfinance, then Nasdaq. Only advances to the
+    Tries yfinance first, then Nasdaq, then Stooq (order and why: see the
+    module docstring). Only advances to the
     next source if the current one raises — an empty-but-well-formed
     response (no new session yet) is not an error and does not trigger
     the fallback.
     """
     errors = {}
-    for source_name, fetch in (("stooq", fetch_stooq), ("yfinance", fetch_yfinance), ("nasdaq", fetch_nasdaq)):
+    for source_name, fetch in (("yfinance", fetch_yfinance), ("nasdaq", fetch_nasdaq), ("stooq", fetch_stooq)):
         try:
             return fetch(since), source_name
         except Exception as error:
@@ -135,4 +167,4 @@ def fetch_new_prices(since: date) -> tuple[list[PriceRow], str]:
 
     raise SourceError(
         "all price sources failed: " + ", ".join(f"{name}={error!r}" for name, error in errors.items())
-    ) from errors["nasdaq"]
+    ) from errors["stooq"]

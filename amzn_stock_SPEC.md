@@ -49,6 +49,13 @@ qui casse une à deux fois par an — d'où le fallback plutôt que l'inverse). 
 exige un User-Agent de navigateur (sinon la requête reste bloquée sans réponse jusqu'au
 timeout, comportement anti-bot distinct du blocage de Stooq).
 
+*Mise à jour du 2026-12-22 :* Stooq étant bloqué à chaque run depuis le 2026-08-30,
+l'ordre d'essai est désormais yfinance → Nasdaq → Stooq (Stooq gardé en dernier recours).
+Les appels Nasdaq et BCE sont retentés jusqu'à 3 fois en cas de timeout ou d'erreur
+serveur. Une clôture `NaN` sur la seule dernière séance renvoyée par yfinance (séance pas
+encore consolidée chez Yahoo) fait ignorer cette séance jusqu'au run suivant au lieu de
+faire échouer la source. Détails et raisons : section « Changes of 2026-12-22 » du README.
+
 **Change.** Banque centrale européenne, `eurofxref-hist.csv` : EUR/USD quotidien officiel
 depuis 1999, un seul fichier, ni clé ni quota. Attention, la BCE publie des **dollars par euro**
 (≈ 1,14) : il faut l'inverser pour obtenir la colonne `eur_per_usd`. Marquer ces lignes `ecb`.
@@ -77,6 +84,11 @@ dans le template → écrire `index.html` → commiter si le contenu a changé �
 **Alerte de fraîcheur.** Si `history.csv` n'a pas gagné de ligne depuis 5 jours ouvrés,
 faire échouer le job avec un message explicite. Sans cela, une panne de source fige le
 graphe en silence.
+
+*Mise à jour du 2026-12-22 :* c'est désormais le **seul** cas d'échec lié aux sources.
+Une source en panne sur un run isolé produit un avertissement GitHub (pas d'e-mail
+d'échec) et le run suivant rattrape les séances manquantes. Les autres erreurs (fichier
+corrompu, contrôle d'intégrité, bug) font toujours échouer le job immédiatement.
 
 **Workflows planifiés désactivés après 60 jours.** GitHub coupe les workflows `schedule`
 après 60 jours sans activité du dépôt, et les commits poussés par le bot Actions avec le
